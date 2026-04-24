@@ -1,0 +1,19 @@
+# STM32CubeIDE / GNU ARM build output
+Debug/
+Release/
+
+# Object / listing (if built outside Debug/)
+*.o
+*.elf
+*.map
+*.list
+*.bin
+*.hex
+*.d
+*.su
+
+# OS / editor
+Thumbs.db
+.DS_Store
+*.swp
+*~
