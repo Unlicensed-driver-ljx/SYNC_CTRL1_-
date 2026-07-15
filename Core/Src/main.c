@@ -21,11 +21,23 @@
  * 程序执行顺序（上电后）：
  * 1) main() → HAL_Init() 初始化 HAL 库与 SysTick
  * 2) SystemClock_Config() 配置 HSE+PLL，系统时钟 72MHz
- * 3) MX_GPIO_Init() 配置 PB1(LED)、PB5(LOW_SEL/继电器驱动)
+ * 3) MX_GPIO_Init() 配置 PB1(LED)、PB5(LOW_SEL/继电器驱动)；[KEY]可选初始化 PA0
  * 4) MX_USART2_UART_Init() 配置 USART2，115200 8N1
  * 5) HAL_UART_Receive_IT() 启动每接收 1 字节进中断回调
- * 6) while(1) 空循环，实际工作在中断里完成
+ * 6) while(1)：[KEY]启用时 KEY_Scan()；否则空循环（仅串口中断工作）
  * 7) 收到 1 字节 → USART2 中断 → HAL_UART_RxCpltCallback() 解析 H/L/T 并再次启动接收
+ *
+ * ---------- [原代码] 加按键前的执行说明（保留备查，勿删）----------
+ * 3) MX_GPIO_Init() 配置 PB1(LED)、PB5(LOW_SEL/继电器驱动)
+ * 6) while(1) 空循环，实际工作在中断里完成
+ *
+ * ---------- ioc 引脚占用 / 可用对照（STM32F103C8 LQFP48）----------
+ * 已占用：PA2/PA3(USART2)、PB1(LED)、PB5(继电器)、PA13/PA14(SWD)、PD0/PD1(HSE)
+ * 与 PA2/PA3 同口 GPIOA 且空闲：PA0(本工程按键)、PA1、PA4~PA12、PA15 等
+ * 其它空闲示例：PB0、PB2、PB3、PB4、PB6~PB15、PC13 等（以板级飞线可达为准）
+ *
+ * 复原说明见：docs/KEY_CHANGELOG.md
+ * 整文件备份：Core/Src/main.c.pre_key.bak
  */
 
 /* Includes ------------------------------------------------------------------*/
@@ -43,7 +55,9 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+/* ========== [KEY] 总开关：1=启用按键；0=关闭按键（行为同加按键前，仅串口）BEGIN ========== */
+#define KEY_FEATURE_ENABLE  1
+/* ========== [KEY] 总开关 END ========== */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -62,6 +76,20 @@ uint8_t rx; /* 串口中断每次只收 1 字节，暂存于此 */
 #define LOW_SEL_PORT    GPIOB
 #define LED_PIN         GPIO_PIN_1
 #define LED_PORT        GPIOB
+
+#if KEY_FEATURE_ENABLE
+/* ========== [KEY] 按键扩展：宏与状态（与原串口逻辑独立）BEGIN ========== */
+/* 接线：PA0 -- 按键/短接线 -- GND；芯片内部上拉，未按=高，按下=低 */
+#define KEY_PIN           GPIO_PIN_0
+#define KEY_PORT          GPIOA
+#define KEY_DEBOUNCE_MS   20U   /* 消抖时间（毫秒） */
+/* 1=电平跟随（接地=吸合/同H，松开=释放/同L）；0=按一次翻转一次（旧方案，见下方 #if 0） */
+#define KEY_MODE_LEVEL    1
+static uint8_t  key_stable = 1; /* 消抖后的稳定电平：1=松开，0=按下/接地 */
+static uint8_t  key_sample = 1; /* 当前采样电平，用于消抖计时 */
+static uint32_t key_tick = 0;   /* 电平变化时刻，用于消抖 */
+/* ========== [KEY] 按键扩展：宏与状态 END ========== */
+#endif /* KEY_FEATURE_ENABLE */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -69,7 +97,12 @@ void SystemClock_Config(void);   /* 配置 RCC 时钟树 */
 static void MX_GPIO_Init(void); /* 配置 GPIO */
 static void MX_USART2_UART_Init(void); /* 配置 USART2 */
 /* USER CODE BEGIN PFP */
-
+#if KEY_FEATURE_ENABLE
+/* ========== [KEY] 按键扩展：函数声明 BEGIN ========== */
+static void KEY_GPIO_Init(void); /* 配置 PA0 为内部上拉输入 */
+static void KEY_Scan(void);      /* 主循环调用：消抖后控制继电器 */
+/* ========== [KEY] 按键扩展：函数声明 END ========== */
+#endif /* KEY_FEATURE_ENABLE */
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -85,6 +118,105 @@ static void delay_us(uint32_t us)
     __NOP();                /* 单周期空指令 */
 }
 #endif
+
+#if KEY_FEATURE_ENABLE
+/* ========== [KEY] 按键扩展：实现 BEGIN ========== */
+/**
+ * @brief  初始化按键脚 PA0（输入 + 内部上拉）
+ * @note   不改动 PB1/PB5/USART 原有配置；仅新增 PA0
+ */
+static void KEY_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+  __HAL_RCC_GPIOA_CLK_ENABLE(); /* PA 口时钟（USART2 已开过，再开无害） */
+
+  GPIO_InitStruct.Pin = KEY_PIN;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT; /* 数字输入 */
+  GPIO_InitStruct.Pull = GPIO_PULLUP;     /* 内部上拉：松开=高，按下接 GND=低 */
+  HAL_GPIO_Init(KEY_PORT, &GPIO_InitStruct);
+
+  key_sample = (HAL_GPIO_ReadPin(KEY_PORT, KEY_PIN) == GPIO_PIN_SET) ? 1U : 0U;
+  key_stable = key_sample;
+  key_tick = HAL_GetTick();
+
+#if KEY_MODE_LEVEL
+  /* 上电即按 PA0 电平同步 PB5（短接测试/按住上电也有效） */
+  if (key_stable == 0U)
+    HAL_GPIO_WritePin(LOW_SEL_PORT, LOW_SEL_PIN, GPIO_PIN_SET);   /* 接地 → 同串口 H */
+  else
+    HAL_GPIO_WritePin(LOW_SEL_PORT, LOW_SEL_PIN, GPIO_PIN_RESET); /* 悬空 → 同串口 L */
+#endif
+}
+
+/**
+ * @brief  扫描 PA0：稳定低电平→吸合(H)，稳定高电平→释放(L)
+ * @note   与串口 H/L 语义一致；PA0 接 GND 并保持 ≥20ms 即可（可直接短接，无需按键）
+ */
+static void KEY_Scan(void)
+{
+  uint8_t now = (HAL_GPIO_ReadPin(KEY_PORT, KEY_PIN) == GPIO_PIN_SET) ? 1U : 0U;
+
+  /* 采样变化：重新计时消抖 */
+  if (now != key_sample)
+  {
+    key_sample = now;
+    key_tick = HAL_GetTick();
+    return;
+  }
+
+  if ((HAL_GetTick() - key_tick) < KEY_DEBOUNCE_MS)
+    return;
+
+  if (now == key_stable)
+    return;
+
+  key_stable = now;
+
+#if KEY_MODE_LEVEL
+  if (key_stable == 0U)
+    HAL_GPIO_WritePin(LOW_SEL_PORT, LOW_SEL_PIN, GPIO_PIN_SET);   /* 接地 → 吸合 */
+  else
+    HAL_GPIO_WritePin(LOW_SEL_PORT, LOW_SEL_PIN, GPIO_PIN_RESET); /* 松开 → 释放 */
+#else
+  /* [原代码] 翻转模式：按一次翻一次，须先松开再按；上电已接地不会触发 */
+  static uint8_t fired = 0U;
+  if (key_stable == 0U)
+  {
+    if (fired == 0U)
+    {
+      HAL_GPIO_TogglePin(LOW_SEL_PORT, LOW_SEL_PIN);
+      fired = 1U;
+    }
+  }
+  else
+  {
+    fired = 0U;
+  }
+#endif
+}
+
+#if 0
+/* [原代码] 翻转模式 + LED 反馈（LED 未焊时可忽略） */
+static void KEY_Scan_toggle_with_led(void)
+{
+  static uint8_t fired = 0U;
+  uint8_t now = (HAL_GPIO_ReadPin(KEY_PORT, KEY_PIN) == GPIO_PIN_SET) ? 1U : 0U;
+  if (now != key_sample) { key_sample = now; key_tick = HAL_GetTick(); return; }
+  if ((HAL_GetTick() - key_tick) < KEY_DEBOUNCE_MS) return;
+  if (now == key_stable) return;
+  key_stable = now;
+  if (key_stable == 0U && fired == 0U)
+  {
+    HAL_GPIO_TogglePin(LOW_SEL_PORT, LOW_SEL_PIN);
+    HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+    fired = 1U;
+  }
+  else if (key_stable == 1U) { fired = 0U; }
+}
+#endif
+/* ========== [KEY] 按键扩展：实现 END ========== */
+#endif /* KEY_FEATURE_ENABLE */
 
 /* USER CODE END 0 */
 
@@ -121,17 +253,32 @@ int main(void)
   MX_USART2_UART_Init(); /* 串口：PA2/PA3，115200 */
   /* USER CODE BEGIN 2 */
   HAL_UART_Receive_IT(&huart2, &rx, 1); /* 开第一次中断接收：收到 1 字节后进入回调 */
-
+  /* ========== [KEY] 按键扩展：启动后无需额外动作（GPIO 已在 MX_GPIO_Init 里初始化）========== */
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  while (1) /* 主循环：无阻塞任务，串口在后台中断处理 */
+#if KEY_FEATURE_ENABLE
+  while (1) /* [KEY] 主循环：串口在中断处理；按键在此轮询 */
+#else
+  /* [原代码] 加按键前：主循环为空，仅串口中断工作
+  while (1)
+  {
+  }
+  */
+  while (1) /* [原代码] 空循环，串口在后台中断处理 */
+#endif
   {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* 可在此添加周期任务；当前为空 */
+#if KEY_FEATURE_ENABLE
+    /* ========== [KEY] 按键扩展：主循环扫描 BEGIN ========== */
+    KEY_Scan(); /* 按下一次 → 翻转一次继电器；与串口 H/L 并存 */
+    /* ========== [KEY] 按键扩展：主循环扫描 END ========== */
+#else
+    /* [原代码] 可在此添加周期任务；当前为空 */
+#endif
   }
   /* USER CODE END 3 */
 }
@@ -283,6 +430,14 @@ static void MX_GPIO_Init(void)
     /* HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, GPIO_PIN_SET); */   /* 旧方案：确保上电 PB5=高，继电器默认吸合 */
     HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, GPIO_PIN_RESET);       /* 新方案：确保上电 PB5=低，继电器默认不吸合 */
     HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET); /* 低有效 LED：高电平=灯灭 */
+
+#if KEY_FEATURE_ENABLE
+    /* ========== [KEY] 按键扩展：GPIO 初始化（原电路不动，仅新增 PA0）BEGIN ========== */
+    KEY_GPIO_Init();
+    /* ========== [KEY] 按键扩展：GPIO 初始化 END ========== */
+#else
+    /* [原代码] 此处无按键初始化；KEY_FEATURE_ENABLE=0 时保持加按键前行为 */
+#endif
   /* USER CODE END MX_GPIO_Init_2 */
   }
 

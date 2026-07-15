@@ -32,12 +32,24 @@ SYNC_CTRL1/
 |------|------|------|----------|
 | **PA2** | USART2_TX | 输出 | 与上位机/ USB 转串口 **TX 对接方 RX** 相连 |
 | **PA3** | USART2_RX | 输入 | 与上位机 **RX 对接方 TX** 相连 |
+| **PA0** | `[KEY]` 按键/开关 | 输入（内部上拉） | `PA0 -- 按键/开关 -- GND`；**接地=吸合(同H)**，**悬空=释放(同L)** |
 | **PB1** | 用户 LED | 输出 | **低电平点亮**，初始化后置为高（灯灭） |
 | **PB5** | `LOW_SEL` 继电器/选路 | 输出 | 经三极管等驱动继电器；**高电平** 表示吸合侧（代码注释中对应 3-4 支路），**低电平** 为释放/另一路（2-3 支路） |
 | **PD0/PD1** | HSE | 外接晶振 | 与 `SystemClock_Config()` 中 16MHz HSE 配置一致 |
 
+### ioc 已占用 vs 可用（与 PA2/PA3 同类 GPIO）
+
+| 类别 | 引脚 |
+|------|------|
+| **ioc 已占用** | PA2、PA3、PB1、PB5、PA0(按键)、PA13、PA14、PD0、PD1 |
+| **GPIOA 仍空闲（与串口同口）** | PA1、PA4~PA12、PA15 等（换脚时只改 `KEY_PIN`/`KEY_PORT`） |
+| **勿占用** | PA13/PA14（SWD 下载调试）、PD0/PD1（晶振） |
+
 > **注意**：`PB5` 在 `SYNC_CTRL1.ioc` 中先被配置为输入，运行时在 `MX_GPIO_Init()` 用户段再改为推挽输出；上电后软件会将 **ODR 预置为低**，默认不吸合（以 `Core/Src/main.c` 中 `MX_GPIO_Init_2` 实际实现为准，旧方案「默认吸合」以注释块保留，便于切换）。
 
+按键相关代码在 `main.c` 中一律用 `========== [KEY] ... ==========` 块与原串口逻辑分隔；原逻辑用 `[原代码]` 注释保留。  
+**总开关**：`KEY_FEATURE_ENABLE`（`1` 启用 / `0` 关闭，关闭后行为同加按键前）。  
+**改动记录与复原步骤**：见 [`docs/KEY_CHANGELOG.md`](docs/KEY_CHANGELOG.md)；整文件备份：`*.pre_key.bak`。
 ## 时钟
 
 - 外部 **HSE = 16 MHz**（`SYNC_CTRL1.ioc` 中 `RCC.HSE_VALUE`）  
@@ -46,10 +58,9 @@ SYNC_CTRL1/
 
 ## 行为说明
 
-1. 上电：`HAL_Init` → `SystemClock_Config` → `MX_GPIO_Init` → `MX_USART2_UART_Init`  
+1. 上电：`HAL_Init` → `SystemClock_Config` → `MX_GPIO_Init`（含 `[KEY] KEY_GPIO_Init`）→ `MX_USART2_UART_Init`  
 2. `main` 中调用 `HAL_UART_Receive_IT(&huart2, &rx, 1)`，**每收到 1 个字节**进入 `HAL_UART_RxCpltCallback` 解析，并再次启动接收。  
-3. 主循环为空；逻辑全部在**串口接收完成回调**中执行。
-
+3. 主循环调用 `[KEY] KEY_Scan()`：PA0 稳定接地→吸合、悬空→释放（消抖约 20ms）；串口 `H`/`L`/`T` 不变。`KEY_MODE_LEVEL=0` 时为按一次翻转。
 ## 串口配置
 
 | 参数 | 值 |
@@ -85,7 +96,7 @@ SYNC_CTRL1/
 
 - 应用逻辑主要位于 `Core/Src/main.c`  
 - 与 UART GPIO 及 NVIC 相关的中低层设置见 `Core/Src/stm32f1xx_hal_msp.c`  
-- 全片 **AFIO 重映射、PWR** 等见 `HAL_MspInit`（如修改调试引脚/下载方式，需对照参考手册与板级硬件）
+- 全片 **AFIO 重映射、PWR** 等见 `HAL_MspInit`。调试模式须为 **Serial Wire（保留 SWD）**，勿选 **No Debug**（会 `__HAL_AFIO_REMAP_SWJ_DISABLE()`，复位后 OpenOCD 报 `DP initialisation failed`，无法再连）。当前为 `__HAL_AFIO_REMAP_SWJ_NOJTAG()`（关 JTAG、留 SWD）。
 
 ## 许可与声明
 

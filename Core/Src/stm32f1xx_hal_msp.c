@@ -72,9 +72,11 @@ void HAL_MspInit(void)
 
   /* System interrupt init*/
 
-  /** DISABLE: JTAG-DP Disabled and SW-DP Disabled
-  */
-  __HAL_AFIO_REMAP_SWJ_DISABLE();
+  /* [原代码] Cube 配成 No_Debug 时会关死 SWD，复位后 OpenOCD 报 DP initialisation failed：
+   * __HAL_AFIO_REMAP_SWJ_DISABLE();
+   */
+  /** NOJTAG: 关掉 JTAG，保留 SWD（PA13/PA14），方便 CMSIS-DAP / ST-Link 下载调试 */
+  __HAL_AFIO_REMAP_SWJ_NOJTAG();
 
   /* USER CODE BEGIN MspInit 1 */
 
